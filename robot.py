@@ -6,7 +6,9 @@ SAT: 15 dk Fisher yeşilden kırmızıya ilk döndü + 5 dk RSI, SMA'sını aşa
 Mesajda ayrıca: stokastik uyumsuzluğu var/yok, destek-direnç bölgesine yakın/uzak.
 
 Ayrıca fiyat 1 saatlik, 4 saatlik ya da günlük bir destek/dirence gelince, RSI, SMA,
-Fisher ve stokastik değerleriyle haber verir.
+Fisher ve stokastik değerleriyle haber verir. Mesajın sonunda bir karar satırı olur:
+BEKLE, AL/SAT şartı oluştu ya da seviye kırıldı. BEKLE dendiyse seviye 4 saat izlenir,
+şart oluşursa ya da seviye kırılırsa ikinci mesaj gelir.
 
   python3 robot.py              sürekli çalışır
   python3 robot.py --tek        bir kez kontrol eder, son 30 dakikayı tarar (GitHub Actions için)
@@ -225,7 +227,48 @@ def degerler(m, r, rs, k, i):
     return f"RSI {r[i]:.1f} / SMA {rs[i]:.1f} (RSI {'üstte' if r[i] >= rs[i] else 'altta'}), Stokastik {k[i]:.1f}"
 
 
-def seviye_mesaji(ad, tur, grup, fiyat, bes, onbes, f15, i15, canli, an):
+KARAR = {
+    ("destek", "BEKLE"): "⏳ BEKLE: AL şartı henüz oluşmadı",
+    ("destek", "SART"): "🟢 AL şartı oluştu",
+    ("destek", "KIRILDI"): "⛔ AL'ma: destek kırıldı",
+    ("direnç", "BEKLE"): "⏳ BEKLE: SAT şartı henüz oluşmadı",
+    ("direnç", "SART"): "🔴 SAT şartı oluştu",
+    ("direnç", "KIRILDI"): "⛔ SAT'ma: direnç kırıldı",
+}
+
+
+def karar(tur, seviye, m15, m5, f15, r, rs, i5, i15, an):
+    """"KIRILDI" (15 dk mum seviyenin öbür tarafında kapandı), "SART" ya da "BEKLE"."""
+    j = i15 if m15[i15][0] + 900 <= an else i15 - 1     # son kapanmış 15 dk mumu
+    if (m15[j][3] < seviye) if tur == "destek" else (m15[j][3] > seviye):
+        return "KIRILDI"
+    s = sinyal(m15, m5, f15, r, rs, i5, i15)
+    return "SART" if s and s[0] == ("AL" if tur == "destek" else "SAT") else "BEKLE"
+
+
+def izlenenleri_kontrol(sembol, ad, gonderilen, m15, m5, f15, r, rs, i5, i15, canli, an):
+    """BEKLE denen seviyelerde şart oluştu mu ya da seviye kırıldı mı, ona bakar."""
+    for anahtar in [a for a in gonderilen if a.startswith(f"{sembol}:IZLE:")]:
+        _, _, seviye, tur, t0 = anahtar.split(":")
+        if an <= int(t0):
+            continue
+        if an - int(t0) > SEVIYE_SUSMA:
+            gonderilen.discard(anahtar)
+            continue
+        durum = karar(tur, float(seviye), m15, m5, f15, r, rs, i5, i15, an)
+        if durum == "BEKLE":
+            continue
+        telegram("\n".join([
+            f"📍 {ad} {tur}: {float(seviye):.2f}",
+            KARAR[tur, durum],
+            f"Fiyat: {m5[i5][3]:.2f}",
+            "Not: mum henüz kapanmadı." if canli and durum == "SART" else "",
+            datetime.fromtimestamp(an, TR).strftime("%d.%m %H:%M"),
+        ]).replace("\n\n", "\n"))
+        gonderilen.discard(anahtar)
+
+
+def seviye_mesaji(ad, tur, grup, fiyat, bes, onbes, f15, i15, canli, an, durum):
     hedef = "DESTEĞE" if tur == "destek" else "DİRENCE"
     return "\n".join([
         f"📍 {ad} {hedef} geldi",
@@ -235,6 +278,7 @@ def seviye_mesaji(ad, tur, grup, fiyat, bes, onbes, f15, i15, canli, an):
         f"15 dk: {onbes}",
         f"15 dk Fisher: {'yeşil' if f15[i15] > f15[i15 - 1] else 'kırmızı'} ({f15[i15]:.2f})",
         "Not: mum henüz kapanmadı." if canli else "",
+        KARAR[tur, durum],
         datetime.fromtimestamp(an, TR).strftime("%d.%m %H:%M"),
     ]).replace("\n\n", "\n")
 
@@ -344,12 +388,18 @@ def kontrol(sembol, ad, gonderilen, geriye):
             while m15[i15][0] + 900 > an:
                 i15 -= 1
         yakinlik = atr15[i15]
+        izlenenleri_kontrol(sembol, ad, gonderilen, m15, m5, f15, r, rs, i5, i15, canli, an)
         dokunan = yeni_temaslar(sembol, temas(sev, m5, i5, TEMAS_ATR * yakinlik), gonderilen, an, yakinlik)
         for tur in ("destek", "direnç"):
             grup = [g for g in dokunan if g[0] == tur]
             if grup:
+                # birden çok seviye varsa en uçtaki kırılmadan "kırıldı" denmez
+                uc = (min if tur == "destek" else max)(g[2] for g in grup)
+                durum = karar(tur, uc, m15, m5, f15, r, rs, i5, i15, an)
                 telegram(seviye_mesaji(ad, tur, grup, m5[i5][3], degerler(m5, r, rs, k, i5),
-                                       degerler(m15, r15, rs15, k15, i15), f15, i15, canli, an))
+                                       degerler(m15, r15, rs15, k15, i15), f15, i15, canli, an, durum))
+                if durum == "BEKLE":
+                    gonderilen.add(f"{sembol}:IZLE:{uc:.2f}:{tur}:{an}")
                 gonderilen.update(f"{sembol}:SEVIYE:{g[2]:.2f}:{an}" for g in grup)
         s = sinyal(m15, m5, f15, r, rs, i5, i15)
         anahtar = f"{sembol}:{s[0]}:{s[1]}" if s else None
