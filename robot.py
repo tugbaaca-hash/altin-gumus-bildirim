@@ -5,6 +5,9 @@ AL : 15 dk Fisher kırmızıdan yeşile ilk döndü + 5 dk RSI, SMA'sını yukar
 SAT: 15 dk Fisher yeşilden kırmızıya ilk döndü + 5 dk RSI, SMA'sını aşağı kesti
 Mesajda ayrıca: stokastik uyumsuzluğu var/yok, destek-direnç bölgesine yakın/uzak.
 
+Ayrıca fiyat 1 saatlik, 4 saatlik ya da günlük bir destek/dirence gelince, RSI, SMA,
+Fisher ve stokastik değerleriyle haber verir.
+
   python3 robot.py              sürekli çalışır
   python3 robot.py --tek        bir kez kontrol eder, son 30 dakikayı tarar (GitHub Actions için)
   python3 robot.py --deneme     Telegram'a deneme mesajı yollar
@@ -29,6 +32,11 @@ UYUM_YAKIN, UYUM_ONCE = 12, 30      # 5 dk mum: son dip/tepe ile önceki dip/tep
 PIVOT, BOLGE_ATR, BOLGE_SAYISI = 10, 0.5, 6
 YAKIN_ATR = 1.0                     # bölgeye bu kadar ATR (15 dk) içindeyse "yakın"
 KONTROL_SANIYE = 30
+# Büyük destek/direnç (Hızlı Dörtlü'deki çizgilerle aynı kural)
+ZAMAN_DILIMLERI = {"1h": ("1 saatlik", 3600), "4h": ("4 saatlik", 14400), "1d": ("günlük", 86400)}
+SEVIYE_PIVOT, SEVIYE_GENISLIK, SEVIYE_MIN = 5, 0.6, 2
+TEMAS_ATR = 0.25                    # seviyeye bu kadar ATR (15 dk) yaklaşınca "geldi" say
+SEVIYE_SUSMA = 4 * 3600             # aynı seviye için bu süre içinde ikinci mesaj yok
 TR = timezone(timedelta(hours=3))
 
 
@@ -52,7 +60,8 @@ def mumlar(sembol, aralik, adet=1500):
 
 
 def okx(sembol, aralik):
-    url = f"https://www.okx.com/api/v5/market/candles?instId={sembol[:3]}-USDT-SWAP&bar={aralik}&limit=300"
+    okx_aralik = {"1h": "1H", "4h": "4H", "1d": "1Dutc"}.get(aralik, aralik)
+    url = f"https://www.okx.com/api/v5/market/candles?instId={sembol[:3]}-USDT-SWAP&bar={okx_aralik}&limit=300"
     istek = urllib.request.Request(url, headers={"User-Agent": "sinyal-robotu"})
     with urllib.request.urlopen(istek, timeout=20) as r:
         veri = json.load(r)["data"]
@@ -166,6 +175,80 @@ def bolge_notu(m15, fiyat, yon):
     return f"{ad.capitalize()} bölgesine {durum}: {z[0]:.2f} - {z[1]:.2f} ({z[2]} dönüş)"
 
 
+def buyuk_seviyeler(m):
+    """Kapanmış mumlarda en az SEVIYE_MIN kez dönülen seviyeler: [(fiyat, dönüş_sayısı)]."""
+    a, liste = atr(m, 14), []
+    for i in range(2 * SEVIYE_PIVOT, len(m)):
+        p = i - SEVIYE_PIVOT
+        pencere = m[p - SEVIYE_PIVOT:i + 1]
+        noktalar = []
+        if m[p][1] == max(x[1] for x in pencere):
+            noktalar.append(m[p][1])
+        if m[p][2] == min(x[2] for x in pencere):
+            noktalar.append(m[p][2])
+        for v in noktalar:
+            genislik = (a[i] or m[i][1] - m[i][2]) * SEVIYE_GENISLIK
+            for z in liste:
+                if abs(z[0] - v) <= genislik:
+                    z[0] = (z[0] * z[1] + v) / (z[1] + 1)
+                    z[1] += 1
+                    break
+            else:
+                liste.append([v, 1])
+    return [(v, n) for v, n in liste if n >= SEVIYE_MIN]
+
+
+def seviyeler(sembol):
+    """[(zaman dilimi adı, fiyat, dönüş_sayısı)]"""
+    out = []
+    for aralik, (ad, saniye) in ZAMAN_DILIMLERI.items():
+        m = [x for x in mumlar(sembol, aralik) if x[0] + saniye <= time.time()]
+        out += [(ad, v, n) for v, n in buyuk_seviyeler(m)]
+    return out
+
+
+def temas(sev, m5, i5, tolerans):
+    """i5 mumunun değdiği seviyeler. Fiyat üstten geldiyse destek, alttan geldiyse direnç."""
+    once = m5[i5 - 6][3]                      # 30 dakika önceki kapanış
+    _, yuksek, dusuk, _ = m5[i5]
+    out = []
+    for ad, v, n in sev:
+        if dusuk - tolerans <= v <= yuksek + tolerans:
+            if once > v + tolerans:
+                out.append(("destek", ad, v, n))
+            elif once < v - tolerans:
+                out.append(("direnç", ad, v, n))
+    return out
+
+
+def degerler(m, r, rs, k, i):
+    return f"RSI {r[i]:.1f} / SMA {rs[i]:.1f} (RSI {'üstte' if r[i] >= rs[i] else 'altta'}), Stokastik {k[i]:.1f}"
+
+
+def seviye_mesaji(ad, tur, grup, fiyat, bes, onbes, f15, i15, canli, an):
+    hedef = "DESTEĞE" if tur == "destek" else "DİRENCE"
+    return "\n".join([
+        f"📍 {ad} {hedef} geldi",
+        f"Fiyat: {fiyat:.2f}",
+        *[f"{zd.capitalize()} {tur}: {v:.2f} ({n} dönüş)" for _, zd, v, n in grup],
+        f"5 dk: {bes}",
+        f"15 dk: {onbes}",
+        f"15 dk Fisher: {'yeşil' if f15[i15] > f15[i15 - 1] else 'kırmızı'} ({f15[i15]:.2f})",
+        "Not: mum henüz kapanmadı." if canli else "",
+        datetime.fromtimestamp(an, TR).strftime("%d.%m %H:%M"),
+    ]).replace("\n\n", "\n")
+
+
+def yeni_temaslar(sembol, grup, gonderilen, an, yakinlik):
+    """Son SEVIYE_SUSMA içinde bildirilen seviyeleri ayıklar."""
+    eski = []
+    for anahtar in gonderilen:
+        parca = anahtar.split(":")
+        if parca[0] == sembol and parca[1] == "SEVIYE" and an - int(parca[-1]) < SEVIYE_SUSMA:
+            eski.append(float(parca[2]))
+    return [g for g in grup if all(abs(g[2] - x) > yakinlik for x in eski)]
+
+
 def sinyal(m15, m5, f15, r, rs, i5, i15):
     """i5 anındaki durum. Varsa ("AL"|"SAT", 15 dk dönüş mumunun zamanı) döner."""
     if i15 < 2 or i5 < 1 or rs[i5 - 1] is None:
@@ -248,6 +331,9 @@ def kontrol(sembol, ad, gonderilen, geriye):
     kapanis_bekle = os.environ.get("KAPANIS_BEKLE") == "1"
     m15, m5, f15, r, rs, k = hesapla(sembol)
     son = len(m5) - 1
+    sev, atr15 = seviyeler(sembol), atr(m15, 14)
+    r15 = rsi([x[3] for x in m15], RSI_UZUNLUK)
+    rs15, k15 = sma(r15, RSI_SMA), stokastik(m15, STO_K, STO_YUMUSATMA)
     for i5 in range(son - geriye, son + (0 if kapanis_bekle else 1)):
         canli = i5 == son
         an = int(time.time()) if canli else m5[i5][0] + 300
@@ -257,6 +343,14 @@ def kontrol(sembol, ad, gonderilen, geriye):
         if not canli:  # geçmiş mum: yalnızca o an kapanmış 15 dk mumları
             while m15[i15][0] + 900 > an:
                 i15 -= 1
+        yakinlik = atr15[i15]
+        dokunan = yeni_temaslar(sembol, temas(sev, m5, i5, TEMAS_ATR * yakinlik), gonderilen, an, yakinlik)
+        for tur in ("destek", "direnç"):
+            grup = [g for g in dokunan if g[0] == tur]
+            if grup:
+                telegram(seviye_mesaji(ad, tur, grup, m5[i5][3], degerler(m5, r, rs, k, i5),
+                                       degerler(m15, r15, rs15, k15, i15), f15, i15, canli, an))
+                gonderilen.update(f"{sembol}:SEVIYE:{g[2]:.2f}:{an}" for g in grup)
         s = sinyal(m15, m5, f15, r, rs, i5, i15)
         anahtar = f"{sembol}:{s[0]}:{s[1]}" if s else None
         if s and anahtar not in gonderilen:
