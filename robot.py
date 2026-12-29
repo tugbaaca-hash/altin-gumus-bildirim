@@ -3,7 +3,8 @@
 
 AL : 15 dk Fisher kırmızıdan yeşile ilk döndü + 5 dk RSI, SMA'sını yukarı kesti
 SAT: 15 dk Fisher yeşilden kırmızıya ilk döndü + 5 dk RSI, SMA'sını aşağı kesti
-Mesajda ayrıca: stokastik uyumsuzluğu var/yok, destek-direnç bölgesine yakın/uzak.
+Bu "hazırlığı" mesajı yalnızca stokastik uyumsuzluğu varsa gönderilir.
+Mesajda ayrıca: destek-direnç bölgesine yakın/uzak.
 
 Ayrıca fiyat 1 saatlik, 4 saatlik ya da günlük bir destek/dirence gelince, RSI, SMA,
 Fisher ve stokastik değerleriyle haber verir. Mesajın sonunda bir karar satırı olur:
@@ -246,7 +247,7 @@ def karar(tur, seviye, m15, m5, f15, r, rs, i5, i15, an):
     return "SART" if s and s[0] == ("AL" if tur == "destek" else "SAT") else "BEKLE"
 
 
-def izlenenleri_kontrol(sembol, ad, gonderilen, m15, m5, f15, r, rs, i5, i15, canli, an):
+def izlenenleri_kontrol(sembol, ad, gonderilen, m15, m5, f15, r, rs, k, i5, i15, canli, an):
     """BEKLE denen seviyelerde şart oluştu mu ya da seviye kırıldı mı, ona bakar."""
     for anahtar in [a for a in gonderilen if a.startswith(f"{sembol}:IZLE:")]:
         _, _, seviye, tur, t0 = anahtar.split(":")
@@ -257,30 +258,55 @@ def izlenenleri_kontrol(sembol, ad, gonderilen, m15, m5, f15, r, rs, i5, i15, ca
             continue
         durum = karar(tur, float(seviye), m15, m5, f15, r, rs, i5, i15, an)
         if durum == "BEKLE":
+            isaret = f"{sembol}:TERSLIK:{seviye}:{tur}:{t0}"
+            if isaret not in gonderilen and uyumsuzluk(m5, k, i5, "AL" if tur == "destek" else "SAT"):
+                telegram("\n".join([
+                    terslik_satiri(tur),
+                    f"📍 {ad} {tur}: {float(seviye):.2f}",
+                    f"Fiyat: {m5[i5][3]:.2f}",
+                    datetime.fromtimestamp(an, TR).strftime("%d.%m %H:%M"),
+                ]))
+                gonderilen.add(isaret)
             continue
         telegram("\n".join([
             f"📍 {ad} {tur}: {float(seviye):.2f}",
             KARAR[tur, durum],
             f"Fiyat: {m5[i5][3]:.2f}",
+            uyum_satiri(m5, k, i5, tur),
             "Not: mum henüz kapanmadı." if canli and durum == "SART" else "",
             datetime.fromtimestamp(an, TR).strftime("%d.%m %H:%M"),
         ]).replace("\n\n", "\n"))
         gonderilen.discard(anahtar)
 
 
-def seviye_mesaji(ad, tur, grup, fiyat, bes, onbes, f15, i15, canli, an, durum):
+def uyum_satiri(m5, k, i5, tur):
+    """Destekte AL, dirençte SAT yönündeki stokastik uyumsuzluğu."""
+    var = uyumsuzluk(m5, k, i5, "AL" if tur == "destek" else "SAT")
+    yon = "fiyat yeni dip, stokastik daha yukarıda" if tur == "destek" else "fiyat yeni tepe, stokastik daha aşağıda"
+    return f"Stokastik uyumsuzluğu: VAR ({yon})" if var else "Stokastik uyumsuzluğu: yok"
+
+
+def terslik_satiri(tur):
+    if tur == "direnç":
+        return "⚠️ TERSLİK: dirence geldi, fiyat yeni tepe yaptı ama stokastik aşağıda kaldı"
+    return "⚠️ TERSLİK: desteğe geldi, fiyat yeni dip yaptı ama stokastik yukarıda kaldı"
+
+
+def seviye_mesaji(ad, tur, grup, fiyat, bes, onbes, f15, i15, canli, an, durum, uyum):
     hedef = "DESTEĞE" if tur == "destek" else "DİRENCE"
     return "\n".join([
+        terslik_satiri(tur) if "VAR" in uyum else "",
         f"📍 {ad} {hedef} geldi",
         f"Fiyat: {fiyat:.2f}",
         *[f"{zd.capitalize()} {tur}: {v:.2f} ({n} dönüş)" for _, zd, v, n in grup],
         f"5 dk: {bes}",
         f"15 dk: {onbes}",
         f"15 dk Fisher: {'yeşil' if f15[i15] > f15[i15 - 1] else 'kırmızı'} ({f15[i15]:.2f})",
+        uyum,
         "Not: mum henüz kapanmadı." if canli else "",
         KARAR[tur, durum],
         datetime.fromtimestamp(an, TR).strftime("%d.%m %H:%M"),
-    ]).replace("\n\n", "\n")
+    ]).replace("\n\n", "\n").strip()
 
 
 def yeni_temaslar(sembol, grup, gonderilen, an, yakinlik):
@@ -388,7 +414,7 @@ def kontrol(sembol, ad, gonderilen, geriye):
             while m15[i15][0] + 900 > an:
                 i15 -= 1
         yakinlik = atr15[i15]
-        izlenenleri_kontrol(sembol, ad, gonderilen, m15, m5, f15, r, rs, i5, i15, canli, an)
+        izlenenleri_kontrol(sembol, ad, gonderilen, m15, m5, f15, r, rs, k, i5, i15, canli, an)
         dokunan = yeni_temaslar(sembol, temas(sev, m5, i5, TEMAS_ATR * yakinlik), gonderilen, an, yakinlik)
         for tur in ("destek", "direnç"):
             grup = [g for g in dokunan if g[0] == tur]
@@ -397,15 +423,20 @@ def kontrol(sembol, ad, gonderilen, geriye):
                 uc = (min if tur == "destek" else max)(g[2] for g in grup)
                 durum = karar(tur, uc, m15, m5, f15, r, rs, i5, i15, an)
                 telegram(seviye_mesaji(ad, tur, grup, m5[i5][3], degerler(m5, r, rs, k, i5),
-                                       degerler(m15, r15, rs15, k15, i15), f15, i15, canli, an, durum))
+                                       degerler(m15, r15, rs15, k15, i15), f15, i15, canli, an, durum,
+                                       uyum_satiri(m5, k, i5, tur)))
                 if durum == "BEKLE":
                     gonderilen.add(f"{sembol}:IZLE:{uc:.2f}:{tur}:{an}")
+                    if uyumsuzluk(m5, k, i5, "AL" if tur == "destek" else "SAT"):
+                        gonderilen.add(f"{sembol}:TERSLIK:{uc:.2f}:{tur}:{an}")
                 gonderilen.update(f"{sembol}:SEVIYE:{g[2]:.2f}:{an}" for g in grup)
         s = sinyal(m15, m5, f15, r, rs, i5, i15)
         anahtar = f"{sembol}:{s[0]}:{s[1]}" if s else None
-        if s and anahtar not in gonderilen:
+        # "hazırlığı" mesajı yalnızca stokastik uyumsuzluğu varken gider; uyumsuzluk
+        # aynı dönüşte sonradan oluşabileceği için gönderilmeyen sinyal kaydedilmez
+        if s and anahtar not in gonderilen and uyumsuzluk(m5, k, i5, s[0]):
             fiyat = m5[i5][3]
-            telegram(mesaj(ad, s[0], fiyat, uyumsuzluk(m5, k, i5, s[0]),
+            telegram(mesaj(ad, s[0], fiyat, True,
                            bolge_notu(m15[:i15 + 1], fiyat, s[0]), canli, an))
             gonderilen.add(anahtar)
 
