@@ -1,4 +1,6 @@
 name: sinyal-robotu
+# GitHub zamanlı çalıştırmaları geciktirdiği için robot bir kez başlayınca yaklaşık
+# 5,5 saat açık kalır ve 5 dakikada bir bakar; sırada bekleyen çalışma devralır.
 on:
   schedule:
     - cron: "*/5 * * * *"
@@ -9,13 +11,13 @@ on:
         type: boolean
         default: false
 concurrency:
-  group: sinyal-robotu
+  group: ${{ inputs.deneme && 'sinyal-deneme' || 'sinyal-robotu' }}
 permissions:
   contents: read
 jobs:
   kontrol:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 345
     env:
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -26,7 +28,17 @@ jobs:
           path: gonderilen.json
           key: gonderilen-${{ github.run_id }}
           restore-keys: gonderilen-
-      - run: python3 robot.py ${{ inputs.deneme && '--deneme' || '--tek' }}
+      - if: ${{ inputs.deneme }}
+        run: python3 robot.py --deneme
+      - if: ${{ !inputs.deneme }}
+        run: |
+          bitis=$((SECONDS + 19800))
+          sonuc=0
+          while [ $SECONDS -lt $bitis ]; do
+            if python3 robot.py --tek; then sonuc=0; else sonuc=1; fi
+            sleep 300
+          done
+          exit $sonuc
       - uses: actions/cache/save@v4
         if: always() && hashFiles('gonderilen.json') != ''
         with:
